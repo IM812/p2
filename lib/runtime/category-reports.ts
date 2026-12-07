@@ -3,13 +3,17 @@ import type { AppSettings, ID } from '../types'
 import { normalizeInvite } from '../growth-settings'
 import { explainError, humanizeError } from '../error-explain'
 import { localDayStart } from './ai-usage'
-import { botSend, escapeHtml } from './bot'
+import { botPin, botSend, botUnpin, escapeHtml } from './bot'
 import { botForCategory } from './bots'
 import { buildAgentReport } from './category-agent'
 import { errorText, logEvent } from './events'
 import { ncViewsReportParts } from './nc-monitor'
 
-export type ReportPeriod = 'daily' | 'weekly'
+export type ReportPeriod = 'daily' | 'weekly' | 'monthly'
+
+/** How many days back the report reaches, today included. */
+const PERIOD_DAYS: Record<ReportPeriod, number> = { daily: 1, weekly: 7, monthly: 30 }
+const PERIOD_LABEL: Record<ReportPeriod, string> = { daily: 'За день', weekly: 'За неделю', monthly: 'За месяц' }
 
 export interface ReportRow {
   category_id: ID
@@ -297,7 +301,7 @@ export interface ReportWindow {
 }
 
 export async function buildCategoryReport(categoryId: ID, period: ReportPeriod, tz: string, window?: ReportWindow) {
-  const since = window?.since ?? (await localDayStart(tz, period === 'weekly' ? 6 : 0))
+  const since = window?.since ?? (await localDayStart(tz, PERIOD_DAYS[period] - 1))
   const [cat, funnel, apps, votes, chats, top, silent, accounts, operators, invites, perInviter, inviteError] = await Promise.all([
     q1<{ name: string; status: string; invite_settings: unknown }>('select name, status, invite_settings from categories where id = $1', [categoryId]),
     q1<{ received: number; passed: number; rejected: number; errors: number }>(
@@ -383,13 +387,13 @@ export async function buildCategoryReport(categoryId: ID, period: ReportPeriod, 
   const inv = invites ?? { done: 0, skipped: 0, failed: 0, pending: 0 }
   const invite = normalizeInvite(cat.invite_settings)
   const day = new Intl.DateTimeFormat('ru-RU', { timeZone: tz, day: '2-digit', month: '2-digit', year: 'numeric' })
-  const range = period === 'weekly' ? `${day.format(since)} – ${day.format(new Date())}` : day.format(new Date())
+  const range = period === 'daily' ? day.format(new Date()) : `${day.format(since)} – ${day.format(new Date())}`
 
   const states = accounts.map((acc) => ({ acc, ...accountState(acc, tz) }))
 
   const h = escapeHtml
   const num = (n: number) => n.toLocaleString('ru-RU')
-  const periodLine = window ? `${window.label} · ${range}` : `${period === 'weekly' ? 'За неделю' : 'За день'} · ${range}`
+  const periodLine = window ? `${window.label} · ${range}` : `${PERIOD_LABEL[period]} · ${range}`
   const outsideStates = outside.map((acc) => ({ acc, ...accountState(acc, tz) }))
   const everyone = [...states, ...outsideStates]
   const worked = everyone.filter((s) => sentTotal(outputOf(s.acc.id)) > 0).length
@@ -565,8 +569,24 @@ export async function sendCategoryReport(row: ReportRow, tz: string, window?: Re
   }
 
   const viewsBot = await botForCategory(row.bot_id)
-  for (const part of await ncViewsReportParts(settings, row.category_id)) {
-    await botSend(viewsBot.token, own, part, [], { html: true })
+  const parts = await ncViewsReportParts(settings, row.category_id, row.period)
+  const sentIds: number[] = []
+  for (const part of parts) {
+    sentIds.push((await botSend(viewsBot.token, own, part, [], { html: true })).message_id)
+  }
+  // Answers to a command are not pinned: only the scheduled or manual report of the category's own group is.
+  if (!opts.here && sentIds.length) await pinReport(viewsBot.token, own, row.category_id, sentIds[0])
+}
+
+/** Replaces the previous pinned report with the new one. A group where the bot cannot pin still gets the report. */
+async function pinReport(token: string, target: { chatId: string; topicId: number | null }, categoryId: ID, messageId: number) {
+  try {
+    const prev = await q1<{ pinned_message_id: string | null }>('select pinned_message_id::text from category_reports where category_id = $1', [categoryId])
+    if (prev?.pinned_message_id) await botUnpin(token, target, Number(prev.pinned_message_id)).catch(() => {})
+    await botPin(token, target, messageId)
+    await q('update category_reports set pinned_message_id = $2 where category_id = $1', [categoryId, messageId])
+  } catch (err) {
+    await logEvent({ level: 'warning', type: 'delivery_error', categoryId, summary: `Отчёт отправлен, но не закреплён: ${errorText(err)}. Дайте боту право закреплять сообщения` }).catch(() => {})
   }
 }
 
@@ -647,17 +667,18 @@ export async function runCategoryReports(s: AppSettings) {
   const due = await q<ReportRow & { sent_key: string }>(
     `with t as (
        select to_char(now() at time zone $1, 'YYYY-MM-DD') as d, to_char(now() at time zone $1, 'IYYY-"W"IW') as w,
+              to_char(now() at time zone $1, 'YYYY-MM') as m,
               extract(hour from now() at time zone $1)::int as h, extract(isodow from now() at time zone $1)::int as dow
      )
      update category_reports r
         set attempt_at = now()
        from t
       where r.enabled and r.chat_id <> '' and t.h >= r.hour
-        and (r.period = 'daily' or t.dow >= r.weekday)
-        and r.last_sent_key <> case when r.period = 'daily' then t.d else t.w end
+        and (r.period <> 'weekly' or t.dow >= r.weekday)
+        and r.last_sent_key <> case r.period when 'daily' then t.d when 'weekly' then t.w else t.m end
         and (r.attempt_at is null or r.attempt_at < now() - make_interval(mins => $2))
       returning r.category_id, r.bot_id, r.chat_id, r.topic_id, r.period, r.agent_enabled,
-                case when r.period = 'daily' then t.d else t.w end as sent_key`,
+                case r.period when 'daily' then t.d when 'weekly' then t.w else t.m end as sent_key`,
     [tz, REPORT_RETRY_MINUTES],
   )
   const commonChat = s.summaryChatId?.trim()

@@ -31,7 +31,7 @@ interface Draft {
   botId: string | null
   chatId: string
   topic: string
-  period: 'daily' | 'weekly'
+  period: 'daily' | 'weekly' | 'monthly'
   hour: string
   weekday: string
   agentEnabled: boolean
@@ -266,6 +266,7 @@ function ReportForm({ category, report, bots }: { category: CategoryView; report
               <ToggleGroup variant="outline" size="sm" value={[d.period]} onValueChange={(v) => v[0] && set('period', v[0] as Draft['period'])} aria-label="Период отчёта">
                 <ToggleGroupItem value="daily">Каждый день</ToggleGroupItem>
                 <ToggleGroupItem value="weekly">Раз в неделю</ToggleGroupItem>
+                <ToggleGroupItem value="monthly">Раз в месяц</ToggleGroupItem>
               </ToggleGroup>
             </Field>
             <div className="flex flex-col gap-4 sm:flex-row">
@@ -327,7 +328,7 @@ function ReportForm({ category, report, bots }: { category: CategoryView; report
 
       <Section
         title="Как выглядит отчёт"
-        description={`Данные ${d.period === 'weekly' ? 'за последние 7 дней' : 'за сегодня'} — так бот пришлёт его в группу`}
+        description={`Данные ${d.period === 'monthly' ? 'за последние 30 дней' : d.period === 'weekly' ? 'за последние 7 дней' : 'за сегодня'} — так бот пришлёт его в группу. Отчёт по просмотрам закрепляется в группе автоматически: боту нужно право закреплять сообщения`}
         actions={
           <Button variant="outline" size="sm" onClick={showPreview} disabled={previewing}>
             {previewing ? <Spinner data-icon="inline-start" /> : <EyeIcon data-icon="inline-start" />}

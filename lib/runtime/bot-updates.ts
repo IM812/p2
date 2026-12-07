@@ -168,7 +168,12 @@ async function bindReportGroup(bot: BotRow, m: TgMessage, code: string) {
   await logEvent({ level: 'info', type: 'settings_changed', categoryId: row.category_id, summary: `Группа «${m.chat.title ?? m.chat.id}» привязана к отчётам категории «${row.name}»` }).catch(() => undefined)
   const at = `${String(row.hour).padStart(2, '0')}:00`
   const days = ['понедельник', 'вторник', 'среду', 'четверг', 'пятницу', 'субботу', 'воскресенье']
-  const when = row.period === 'weekly' ? `Раз в неделю, в ${days[row.weekday - 1] ?? 'понедельник'} в ${at}` : `Каждый день в ${at}`
+  const when =
+    row.period === 'weekly'
+      ? `Раз в неделю, в ${days[row.weekday - 1] ?? 'понедельник'} в ${at}`
+      : row.period === 'monthly'
+        ? `Раз в месяц, 1-го числа в ${at}`
+        : `Каждый день в ${at}`
   const mention = bot.username ? `@${bot.username}` : ''
   await sendFollowingMigration(bot, m.chat, replyParams(m), (chat) =>
     [
@@ -184,7 +189,7 @@ async function bindReportGroup(bot: BotRow, m: TgMessage, code: string) {
 }
 
 async function reportsOfChat(chatId: string) {
-  return q<{ category_id: ID; name: string; bot_id: ID | null; chat_id: string; topic_id: number | null; period: 'daily' | 'weekly'; agent_enabled: boolean; enabled: boolean }>(
+  return q<{ category_id: ID; name: string; bot_id: ID | null; chat_id: string; topic_id: number | null; period: 'daily' | 'weekly' | 'monthly'; agent_enabled: boolean; enabled: boolean }>(
     `select r.category_id, c.name, r.bot_id, r.chat_id, r.topic_id, r.period, r.agent_enabled, r.enabled
      from category_reports r join categories c on c.id = r.category_id where r.chat_id = $1 order by c.name`,
     [chatId],
@@ -352,7 +357,7 @@ async function allCategoriesReportCommand(bot: BotRow, m: TgMessage, rawArg: str
     return
   }
   const nameFilter = (window || !first ? rest : [first, ...rest]).join(' ').trim().toLowerCase()
-  const rows = await q<{ category_id: ID; name: string; period: 'daily' | 'weekly'; agent_enabled: boolean }>(
+  const rows = await q<{ category_id: ID; name: string; period: 'daily' | 'weekly' | 'monthly'; agent_enabled: boolean }>(
     `select c.id as category_id, c.name, coalesce(r.period, 'daily') as period, coalesce(r.agent_enabled, false) as agent_enabled
        from categories c left join category_reports r on r.category_id = c.id
       where c.status = 'active' order by c.name`,

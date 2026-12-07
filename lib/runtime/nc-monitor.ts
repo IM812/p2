@@ -435,6 +435,7 @@ interface OwnViewsRow {
   total: number | null
   day_base: number | null
   week_base: number | null
+  month_base: number | null
   first: number | null
   snapshots: number
 }
@@ -456,8 +457,16 @@ function gain(r: OwnViewsRow, base: number | null): Gain | null {
 
 const gainText = (g: Gain | null, label: string) => (g ? `+${num(g.value)} ${label}${g.partial ? '*' : ''}` : `${label}: первый замер`)
 
+export type ViewsPeriod = 'daily' | 'weekly' | 'monthly'
+
+const VIEWS_PERIODS: Record<ViewsPeriod, { base: 'day_base' | 'week_base' | 'month_base'; label: string; title: string }> = {
+  daily: { base: 'day_base', label: 'за сутки', title: 'Дневной отчёт: просмотры постов' },
+  weekly: { base: 'week_base', label: 'за неделю', title: 'Недельный отчёт: просмотры постов' },
+  monthly: { base: 'month_base', label: 'за месяц', title: 'Месячный отчёт: просмотры постов' },
+}
+
 /** Views of the tracked accounts; with a category id, only of that category's accounts. */
-export async function buildNcViewsReport(s: AppSettings, categoryId?: string) {
+export async function buildNcViewsReport(s: AppSettings, categoryId?: string, period?: ViewsPeriod) {
   const category = categoryId ? await q1<{ name: string }>('select name from categories where id = $1', [categoryId]) : null
   const rows = await q<OwnViewsRow>(
     `with series as (
@@ -470,6 +479,7 @@ export async function buildNcViewsReport(s: AppSettings, categoryId?: string) {
             (select x.v from series x where x.account_id = a.id order by x.taken_at desc limit 1) as total,
             (select x.v from series x where x.account_id = a.id and x.taken_at <= now() - interval '22 hours' order by x.taken_at desc limit 1) as day_base,
             (select x.v from series x where x.account_id = a.id and x.taken_at <= now() - interval '6 days 22 hours' order by x.taken_at desc limit 1) as week_base,
+            (select x.v from series x where x.account_id = a.id and x.taken_at <= now() - interval '29 days 22 hours' order by x.taken_at desc limit 1) as month_base,
             (select x.v from series x where x.account_id = a.id order by x.taken_at asc limit 1) as first,
             (select count(*)::int from series x where x.account_id = a.id) as snapshots
      from telegram_accounts a
@@ -482,14 +492,21 @@ export async function buildNcViewsReport(s: AppSettings, categoryId?: string) {
   const sum = (items: Array<Gain | null>) => items.reduce((acc, g) => acc + (g?.value ?? 0), 0)
   let partial = false
 
+  // Without a period (the /views command) the report shows both the day and the week.
+  const shown: ViewsPeriod[] = period ? [period] : ['daily', 'weekly']
   const summary = (label: string, group: OwnViewsRow[]) => {
-    const day = group.map((r) => gain(r, r.day_base))
-    const week = group.map((r) => gain(r, r.week_base))
+    const gains = Object.fromEntries(shown.map((p) => [p, group.map((r) => gain(r, r[VIEWS_PERIODS[p].base]))])) as Record<ViewsPeriod, Array<Gain | null>>
     const total = group.reduce((acc, r) => acc + (r.total ?? 0), 0)
-    return { day, week, line: `${label}: <b>${num(total)}</b>${day.some(Boolean) ? ` · за сутки: <b>+${num(sum(day))}</b>` : ''}${week.some(Boolean) ? ` · за неделю: <b>+${num(sum(week))}</b>` : ''}` }
+    const parts = shown.filter((p) => gains[p].some(Boolean)).map((p) => ` · ${VIEWS_PERIODS[p].label}: <b>+${num(sum(gains[p]))}</b>`)
+    return { gains, line: `${label}: <b>${num(total)}</b>${parts.join('')}` }
   }
 
-  const lines = [`👁 <b>Просмотры постов в своих каналах</b>`, `<i>${h(s.workspaceName)}${category ? ` · ${h(category.name)}` : ''}</i>`, '', summary('Всего', measured).line]
+  const tz = s.timezone || 'Europe/Moscow'
+  const day = new Intl.DateTimeFormat('ru-RU', { timeZone: tz, day: '2-digit', month: '2-digit', year: 'numeric' })
+  const now = new Date()
+  const range = period && period !== 'daily' ? `${day.format(new Date(now.getTime() - (period === 'weekly' ? 6 : 29) * 86_400_000))} – ${day.format(now)}` : day.format(now)
+  const title = `👁 <b>${period ? VIEWS_PERIODS[period].title : 'Просмотры постов в своих каналах'}</b> · ${range}`
+  const lines = [title, `<i>${h(s.workspaceName)}${category ? ` · ${h(category.name)}` : ''}</i>`, '', summary('Всего', measured).line]
   if (!measured.length) lines.push('', 'Замеров пока нет: они появятся после первого сбора.')
   // Spammers and neurocommenters are counted apart: each role has its own total.
   const isSpammer = (r: OwnViewsRow) => r.roles.includes('чаттер')
@@ -498,12 +515,12 @@ export async function buildNcViewsReport(s: AppSettings, categoryId?: string) {
     ['Чаттеры', measured.filter(isSpammer)],
   ] as const) {
     if (!group.length) continue
-    const { day, week, line } = summary(`<b>${title}</b>`, group)
+    const { gains, line } = summary(`<b>${title}</b>`, group)
     lines.push('', line)
     group.forEach((r, i) => {
-      if (day[i]?.partial || week[i]?.partial) partial = true
+      if (shown.some((p) => gains[p][i]?.partial)) partial = true
       const channel = r.channel_username ? ` · <a href="${h(`https://t.me/${r.channel_username}`)}">канал</a>` : ''
-      lines.push(`• ${accountLabel(r.name, r.username)}${channel} — <b>${num(r.total ?? 0)}</b> · ${gainText(day[i], 'за сутки')} · ${gainText(week[i], 'за неделю')}`)
+      lines.push(`• ${accountLabel(r.name, r.username)}${channel} — <b>${num(r.total ?? 0)}</b> · ${shown.map((p) => gainText(gains[p][i], VIEWS_PERIODS[p].label)).join(' · ')}`)
     })
   }
   if (partial) lines.push('', '<i>* считается с первого замера: полных суток или недели истории ещё нет</i>')
@@ -527,8 +544,8 @@ function chunkLines(lines: string[], limit = 3800) {
 }
 
 /** The report from the stored snapshots, split to fit Telegram messages; used by the /views bot command. */
-export async function ncViewsReportParts(s: AppSettings, categoryId?: string) {
-  return chunkLines(await buildNcViewsReport(s, categoryId))
+export async function ncViewsReportParts(s: AppSettings, categoryId?: string, period?: ViewsPeriod) {
+  return chunkLines(await buildNcViewsReport(s, categoryId, period))
 }
 
 async function sendViewsReport(s: AppSettings, provider: ClientProvider) {

@@ -127,6 +127,15 @@ export async function botSend(token: string, target: BotTarget, text: string, bu
   })
 }
 
+/** Pins a message silently; needs the "pin messages" right in the group. */
+export async function botPin(token: string, target: BotTarget, messageId: number) {
+  return botCall<true>(token, 'pinChatMessage', { chat_id: target.chatId, message_id: messageId, disable_notification: true })
+}
+
+export async function botUnpin(token: string, target: BotTarget, messageId: number) {
+  return botCall<true>(token, 'unpinChatMessage', { chat_id: target.chatId, message_id: messageId })
+}
+
 export async function botReact(token: string, chatId: string, messageId: number, emoji: string) {
   return botCall<true>(token, 'setMessageReaction', { chat_id: chatId, message_id: messageId, reaction: [{ type: 'emoji', emoji }] })
 }

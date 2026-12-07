@@ -634,7 +634,7 @@ export interface CategoryReportSettings {
   botId: ID | null
   chatId: string
   topicId: number | null
-  period: 'daily' | 'weekly'
+  period: 'daily' | 'weekly' | 'monthly'
   /** Local hour in the workspace timezone. */
   hour: number
   /** ISO weekday 1 (Mon) … 7 (Sun), used by weekly reports. */

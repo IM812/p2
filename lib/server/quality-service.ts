@@ -85,7 +85,7 @@ interface ReportDbRow {
   bot_id: ID | null
   chat_id: string
   topic_id: number | null
-  period: 'daily' | 'weekly'
+  period: 'daily' | 'weekly' | 'monthly'
   hour: number
   weekday: number
   agent_enabled: boolean
@@ -174,7 +174,7 @@ export const qualityService: Pick<
       next.topic_id = t
     }
     if (patch.period !== undefined) {
-      if (patch.period !== 'daily' && patch.period !== 'weekly') throw new ServiceError('Некорректный период')
+      if (patch.period !== 'daily' && patch.period !== 'weekly' && patch.period !== 'monthly') throw new ServiceError('Некорректный период')
       next.period = patch.period
     }
     if (patch.hour !== undefined) {
