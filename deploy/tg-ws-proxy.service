@@ -1,0 +1,24 @@
+[Unit]
+Description=tg-ws-proxy (local MTProto -> WebSocket bridge to Telegram DCs) for the Telegram Parser Worker
+After=network-online.target
+Wants=network-online.target
+Before=telegram-worker.service
+
+[Service]
+Type=simple
+User=tgworker
+WorkingDirectory=/opt/tg-ws-proxy
+# File with one line: TG_WS_PROXY_SECRET=<32 hex chars>, e.g. from `openssl rand -hex 16`.
+# The Worker's TELEGRAM_PROXY must use the same secret with the "dd" prefix.
+EnvironmentFile=/opt/tg-ws-proxy/secret.env
+# Listen only on localhost: the proxy is for the Worker on this VPS, not a public proxy.
+ExecStart=/opt/tg-ws-proxy/.venv/bin/python -u -m proxy.tg_ws_proxy --host 127.0.0.1 --port 1443 --secret ${TG_WS_PROXY_SECRET} --dc-ip 2:149.154.167.220 --dc-ip 4:149.154.167.220
+Restart=always
+RestartSec=5
+NoNewPrivileges=true
+ProtectSystem=strict
+ReadWritePaths=/opt/tg-ws-proxy
+PrivateTmp=true
+
+[Install]
+WantedBy=multi-user.target

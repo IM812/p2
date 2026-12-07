@@ -1,0 +1,18 @@
+pmOnFail: ignore
+
+minimumReleaseAgeExclude:
+  - '@next/*'
+  - next
+
+overrides:
+  undici: ^7.30.1
+  ip-address: ^10.3.1
+  nanoid@3: ^3.3.18
+  browserslist: ^4.28.7
+  source-map-js: ^1.2.2
+
+allowBuilds:
+  bufferutil: false
+  es5-ext: false
+  esbuild: true
+  utf-8-validate: false

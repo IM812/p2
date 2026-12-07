@@ -1,0 +1,25 @@
+[Unit]
+Description=Telegram Parser panel (Next.js, behind Caddy)
+After=network-online.target
+Wants=network-online.target
+StartLimitIntervalSec=0
+
+[Service]
+Type=simple
+User=tgworker
+WorkingDirectory=/opt/telegram-parser
+Environment=NODE_ENV=production
+Environment=COREPACK_ENABLE_DOWNLOAD_PROMPT=0
+Environment=DATABASE_APP_NAME=tg-panel
+EnvironmentFile=/opt/telegram-parser/.env
+# Caddy terminates TLS on 443 and proxies here; the panel itself is never exposed.
+ExecStart=/usr/bin/env pnpm exec next start -H 127.0.0.1 -p 3000
+Restart=always
+RestartSec=3
+NoNewPrivileges=true
+ProtectSystem=strict
+ReadWritePaths=/opt/telegram-parser
+PrivateTmp=true
+
+[Install]
+WantedBy=multi-user.target

@@ -1,0 +1,29 @@
+[Unit]
+Description=Telegram Parser Worker (MTProto listener + AI pipeline)
+After=network-online.target tg-ws-proxy.service
+Wants=network-online.target
+# Never give up restarting, however often it crashes (network or database outages).
+StartLimitIntervalSec=0
+
+[Service]
+Type=simple
+User=tgworker
+WorkingDirectory=/opt/telegram-parser
+# A stable ID lets a restarted worker take over at once instead of waiting out its own previous heartbeat.
+Environment=WORKER_ID=vps-1
+Environment=NODE_ENV=production
+Environment=COREPACK_ENABLE_DOWNLOAD_PROMPT=0
+EnvironmentFile=/opt/telegram-parser/.env
+ExecStart=/usr/bin/env pnpm worker
+Restart=always
+RestartSec=3
+# Give in-flight AI calls time to finish on stop.
+TimeoutStopSec=30
+KillSignal=SIGTERM
+NoNewPrivileges=true
+ProtectSystem=strict
+ReadWritePaths=/opt/telegram-parser
+PrivateTmp=true
+
+[Install]
+WantedBy=multi-user.target
