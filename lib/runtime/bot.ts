@@ -106,6 +106,21 @@ export const escapeHtml = (s: string) => s.replace(/&/g, '&amp;').replace(/</g, 
 /** Plain-text version of a message written with the <b>/<i>/<code> tags botSend accepts in html mode. */
 export const stripHtml = (s: string) => s.replace(/<[^>]+>/g, '').replace(/&lt;/g, '<').replace(/&gt;/g, '>').replace(/&amp;/g, '&')
 
+/** Splits a long report at line breaks into Telegram-sized messages, so nothing at the end is cut off. */
+export function splitLines(text: string, limit = 3800) {
+  const parts: string[] = []
+  let cur = ''
+  for (const line of text.split('\n')) {
+    const next = cur ? `${cur}\n${line}` : line
+    if (next.length > limit && cur) {
+      parts.push(cur)
+      cur = line
+    } else cur = next
+  }
+  parts.push(cur)
+  return parts.filter((p) => p.trim())
+}
+
 /** In html mode a long text is cut at a line break, so a tag is never left open. */
 function clip(text: string, html: boolean) {
   if (text.length <= 4000) return text

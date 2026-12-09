@@ -1,12 +1,12 @@
 import { q, q1 } from '../server/db'
 import type { AppSettings } from '../types'
 import { formatMoney, localDayStart, snapshotBalance, usageSince } from './ai-usage'
-import { botSend, escapeHtml, stripHtml, type BotTarget } from './bot'
+import { botSend, escapeHtml, splitLines, stripHtml, type BotTarget } from './bot'
 import { botForCategory } from './bots'
-import { BAN_RE, buildCategoryReport, runCategoryAlerts, runCategoryReports, runCategoryReportsNow, runCategoryRoster, type ReportWindow } from './category-reports'
+import { BAN_RE, buildCategoryReport, idleAccounts, runCategoryAlerts, runCategoryReports, runCategoryReportsNow, runCategoryRoster, type ReportWindow } from './category-reports'
 import { DEFAULT_LOSS_THRESHOLD, DEFAULT_NO_APPLICATIONS_HOURS, getChatLossReport, getSilentCategories, hoursText, pruneChatLosses } from './chat-health'
 import { errorText, logEvent } from './events'
-import { accountLabel, runNcDailyReport } from './nc-monitor'
+import { accountLabel, buildNcReport, runNcDailyReport } from './nc-monitor'
 import { READING_ROLES_SQL } from './tg-chats'
 import type { ClientProvider } from './tg-client'
 import { explainError, humanizeError } from '../error-explain'
@@ -27,7 +27,7 @@ async function post(s: AppSettings, stream: Stream, text: string, html = false) 
   const target = targetOf(s, stream)
   if (!target) return false
   const bot = await botForCategory(s.reportBotId ?? null)
-  await botSend(bot.token, target, text, [], { html })
+  for (const part of splitLines(text)) await botSend(bot.token, target, part, [], { html })
   return true
 }
 
@@ -298,7 +298,7 @@ export async function roleOverlap() {
 export async function buildSummary(s: AppSettings, window?: { since: Date; title: string }) {
   const tz = s.timezone || 'Europe/Moscow'
   const since = window?.since ?? (await localDayStart(tz))
-  const [funnel, top, fixes, usage, snap, lost, byCategory, replies, invites, kicked, troubled, limited, roles] = await Promise.all([
+  const [funnel, top, fixes, usage, snap, lost, byCategory, replies, invites, kicked, troubled, limited, roles, idle] = await Promise.all([
     q1<{ received: number; passed: number; applications: number; rejected: number }>(
       `select count(*)::int as received, count(*) filter (where r.filter_passed)::int as passed,
               count(*) filter (where r.outcome = 'application')::int as applications,
@@ -349,6 +349,7 @@ export async function buildSummary(s: AppSettings, window?: { since: Date; title
       [since],
     ),
     roleOverlap(),
+    idleAccounts().catch(() => []),
   ])
   const f = funnel ?? { received: 0, passed: 0, applications: 0, rejected: 0 }
   const cur = snap?.currency ?? ''
@@ -389,6 +390,7 @@ export async function buildSummary(s: AppSettings, window?: { since: Date; title
     '',
     '🛡 <b>Аккаунты</b>',
     ...(problems.length ? problems : ['Всё в порядке: банов и ограничений нет']),
+    ...(idle.length ? [`😴 Без назначения (не в категориях и не в проектах): ${idle.length}`] : []),
     '',
     '👥 <b>Роли и чаты</b>',
     `Парсят: <b>${pluralize(roles.readers, ['аккаунт', 'аккаунта', 'аккаунтов'])}</b> · уникальных чатов <b>${roles.readChats}</b>`,
@@ -471,6 +473,13 @@ async function dailySummary(s: AppSettings) {
           await releaseSlot(key)
           throw err
         }
+        try {
+          const ncSince = slot.window?.since ?? (await localDayStart(tz))
+          const ncTitle = slot.window ? `Нейрокомментинг за последние 24 часа · ${date}` : `Нейрокомментинг за ${date}`
+          await post(s, 'summary', await buildNcReport(s, ncSince, ncTitle), true)
+        } catch (err) {
+          console.error('[reports] отчёт нейрокомментинга в сводке не отправлен:', err)
+        }
       }
     }
     if (s.summaryCategoryReports) {
@@ -501,7 +510,8 @@ export async function runReports(settings?: AppSettings, provider?: ClientProvid
   const steps: [string, () => Promise<void>][] = [
     ['баланс', () => balanceAlert(s)],
     ['сводка', () => dailySummary(s)],
-    ['отчёт нейрокомментинга', () => runNcDailyReport(s)],
+    // The neurocommenting report is part of the main summary; on its own it goes out only when the summary is off.
+    ['отчёт нейрокомментинга', () => (s.notifyDailySummary && targetOf(s, 'summary') ? Promise.resolve() : runNcDailyReport(s))],
     ['отчёты категорий', () => runCategoryReports(s)],
     ['состав категорий', () => runCategoryRoster()],
     ['тревоги категорий', () => runCategoryAlerts(s)],

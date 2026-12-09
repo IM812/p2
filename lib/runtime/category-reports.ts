@@ -3,7 +3,7 @@ import type { AppSettings, ID } from '../types'
 import { normalizeInvite } from '../growth-settings'
 import { explainError, humanizeError } from '../error-explain'
 import { localDayStart } from './ai-usage'
-import { botSend, escapeHtml } from './bot'
+import { botSend, escapeHtml, splitLines } from './bot'
 import { botForCategory } from './bots'
 import { buildAgentReport } from './category-agent'
 import { errorText, logEvent } from './events'
@@ -80,14 +80,16 @@ function nameLink(name: string, url: string | null) {
 const accountLink = (a: CategoryAccount) => nameLink(a.name, accountUrl(a))
 
 /**
- * Accounts that are assigned to the category with an active role: commenters, neurocommenters, inviters and senders.
- * Parsers and accounts that merely read the category's chats are not part of the category's roster, so they never
- * appear in its reports or alerts.
+ * Every account connected to the category in any way, whatever its state: parsers, commenters, neurocommenters,
+ * inviters, senders and accounts whose work category is this one. Broken, banned and spam-blocked accounts stay in
+ * the roster, so reports and alerts always show the whole team, not only the accounts that still work.
  */
 export async function categoryAccounts(categoryId: ID): Promise<CategoryAccount[]> {
   return q<CategoryAccount>(
     `with roles as (
-       select ca.account_id, ca.role from category_accounts ca where ca.category_id = $1 and ca.role <> 'parser'
+       select ca.account_id, ca.role from category_accounts ca where ca.category_id = $1
+       union all
+       select a.id, 'assigned' from telegram_accounts a where a.work_category_id = $1
        union all
        select x::uuid, 'inviter' from categories c, jsonb_array_elements_text(coalesce(c.invite_settings->'accountIds', '[]'::jsonb)) x
         where c.id = $1 and x ~* '^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$'
@@ -112,22 +114,16 @@ export async function categoryAccounts(categoryId: ID): Promise<CategoryAccount[
   )
 }
 
-/**
- * Accounts of enabled neurocomment projects that are not linked to any category. A category can be linked to only one
- * project, so extra projects for the same client stay unlinked and their accounts would otherwise never be reported.
- */
-export async function unlinkedNeurocommenters(): Promise<(CategoryAccount & { campaign: string })[]> {
-  return q<CategoryAccount & { campaign: string }>(
+/** Accounts with their current health (status, spam block), for reports that only know the account ids. */
+export async function accountsByIds(ids: ID[]): Promise<CategoryAccount[]> {
+  if (!ids.length) return []
+  return q<CategoryAccount>(
     `select a.id, a.display_name as name, a.status, a.last_error, a.username, a.phone, a.telegram_id::text as telegram_id,
-            array['neurocommenter']::text[] as roles, 0 as chats, ${SPAM_COLS},
-            string_agg(distinct nc.name, ', ') as campaign
-       from neurocomment_accounts na
-       join neurocomment_campaigns nc on nc.id = na.campaign_id and nc.category_id is null and nc.enabled
-       join telegram_accounts a on a.id = na.account_id
-              and not exists (select 1 from category_report_accounts cra where cra.account_id = a.id)
+            '{}'::text[] as roles, 0 as chats, ${SPAM_COLS}
+       from telegram_accounts a
        ${SPAM_JOIN}
-      group by a.id, sc.status, sc.limited_until, sl.since
-      order by a.display_name`,
+      where a.id = any($1::uuid[])`,
+    [ids],
   )
 }
 
@@ -252,9 +248,9 @@ const ROLE_GROUPS: { role: string; title: string; icon: string }[] = [
   { role: 'neurocommenter', title: 'Нейрокомментаторы', icon: '🤖' },
   { role: 'inviter', title: 'Инвайтеры', icon: '📨' },
   { role: 'sender', title: 'Отправители', icon: '✉️' },
+  { role: 'parser', title: 'Парсеры', icon: '🔎' },
+  { role: 'assigned', title: 'Прочие в категории', icon: '👤' },
 ]
-
-const MAX_IDLE_LINES = 25
 
 const primaryRole = (a: CategoryAccount) => ROLE_GROUPS.find((g) => a.roles.includes(g.role))?.role ?? 'assigned'
 
@@ -266,15 +262,17 @@ function accountLine(a: CategoryAccount, primary: string) {
 }
 
 /** Icon that reflects real work: a healthy account that sent nothing in the period is yellow, not green. */
-const workIcon = (state: AccountState, out: AccountOutput) => (state === 'ok' && sentTotal(out) === 0 ? '🟡' : STATE_ICON[state])
+const workIcon = (state: AccountState, out: AccountOutput, reader = false) =>
+  state === 'ok' && !reader && sentTotal(out) === 0 ? '🟡' : STATE_ICON[state]
 
 /** Lines under an account's name: what it did, what failed and why, and its problem if it has one. */
-function workLines(s: { acc: CategoryAccount; state: AccountState; text: string }, out: AccountOutput, extra: string) {
+function workLines(s: { acc: CategoryAccount; state: AccountState; text: string }, out: AccountOutput, extra: string, reader = false) {
   const h = escapeHtml
   const done = outputText(out)
   const failed = failedTotal(out)
+  const idle = reader ? (s.state === 'ok' ? 'Читает чаты категории' : 'Чаты категории сейчас не читает') : 'За период ничего не отправил'
   return [
-    `      ${done ? `Сделал: <b>${h(done)}</b>` : '<i>За период ничего не отправил</i>'}`,
+    `      ${done ? `Сделал: <b>${h(done)}</b>` : `<i>${idle}</i>`}`,
     ...(failed ? [`      ❌ Не ушло: ${failed}${out.last_failure ? ` — ${h(humanizeError(out.last_failure).slice(0, 160))}` : ''}`] : []),
     ...(extra ? [`      <i>${h(extra)}</i>`] : []),
     ...(s.state === 'ok' ? [] : [`      ⚠️ <b>${h(s.text)}</b>`]),
@@ -365,9 +363,7 @@ export async function buildCategoryReport(categoryId: ID, period: ReportPeriod, 
   ])
   if (!cat) throw new Error('Категория не найдена')
 
-  const rosterIds = new Set(accounts.map((x) => x.id))
-  const outside = (await unlinkedNeurocommenters()).filter((x) => !rosterIds.has(x.id))
-  const outputs = await accountOutputs([...accounts, ...outside].map((x) => x.id), since)
+  const outputs = await accountOutputs(accounts.map((x) => x.id), since)
   const outputOf = (id: ID) => outputs.get(id) ?? NO_OUTPUT
 
   const kicked = accounts.length
@@ -390,78 +386,62 @@ export async function buildCategoryReport(categoryId: ID, period: ReportPeriod, 
   const h = escapeHtml
   const num = (n: number) => n.toLocaleString('ru-RU')
   const periodLine = window ? `${window.label} · ${range}` : `${period === 'weekly' ? 'За неделю' : 'За день'} · ${range}`
-  const outsideStates = outside.map((acc) => ({ acc, ...accountState(acc, tz) }))
-  const everyone = [...states, ...outsideStates]
-  const worked = everyone.filter((s) => sentTotal(outputOf(s.acc.id)) > 0).length
-  const silentOk = everyone.filter((s) => s.state === 'ok' && sentTotal(outputOf(s.acc.id)) === 0).length
-  const everyoneCount = (st: AccountState) => everyone.filter((s) => s.state === st).length
+  type Member = (typeof states)[number]
+  const isReader = (s: Member) => primaryRole(s.acc) === 'parser'
+  const didWork = (s: Member) => sentTotal(outputOf(s.acc.id)) > 0 || (isReader(s) && s.state === 'ok')
+  const worked = states.filter(didWork).length
+  const silentOk = states.filter((s) => s.state === 'ok' && !didWork(s)).length
+  const count = (st: AccountState) => states.filter((s) => s.state === st).length
   const summary = [
-    everyoneCount('spam') && `спамблок ${everyoneCount('spam')}`,
-    everyoneCount('banned') && `бан ${everyoneCount('banned')}`,
-    everyoneCount('auth') && `нужен вход ${everyoneCount('auth')}`,
-    everyoneCount('error') && `ошибка ${everyoneCount('error')}`,
-    everyoneCount('paused') && `на паузе ${everyoneCount('paused')}`,
+    count('spam') && `спамблок ${count('spam')}`,
+    count('banned') && `бан ${count('banned')}`,
+    count('auth') && `нужен вход ${count('auth')}`,
+    count('error') && `ошибка ${count('error')}`,
+    count('paused') && `на паузе ${count('paused')}`,
     silentOk && `исправны, но ничего не сделали ${silentOk}`,
   ].filter(Boolean)
+  const broken = states.filter((s) => s.state !== 'ok' && s.state !== 'paused')
 
-  const memberLines = (members: typeof everyone, extraOf: (s: (typeof everyone)[number]) => string) =>
+  const memberLines = (members: Member[], extraOf: (s: Member) => string) =>
     members.flatMap((s, i) => {
       const out = outputOf(s.acc.id)
       const contact = contactHtml(s.acc)
+      const reader = isReader(s)
       return [
         ...(i ? [''] : []),
-        `${workIcon(s.state, out)} <b>${accountLink(s.acc)}</b>${contact ? ` · ${contact}` : ''}`,
-        ...workLines(s, out, extraOf(s)),
+        `${workIcon(s.state, out, reader)} <b>${accountLink(s.acc)}</b>${contact ? ` · ${contact}` : ''}`,
+        ...workLines(s, out, extraOf(s), reader),
       ]
     })
-  const groupHeader = (icon: string, title: string, members: typeof everyone) => {
-    const w = members.filter((s) => sentTotal(outputOf(s.acc.id)) > 0).length
-    return `${icon} <b>${title}</b> · реально работали ${w} из ${members.length}`
-  }
+  const groupHeader = (icon: string, title: string, members: Member[]) =>
+    `${icon} <b>${title}</b> · реально работали ${members.filter(didWork).length} из ${members.length}`
 
   const lines = [
     `📊 <b>${h(cat.name)}</b>${cat.status === 'paused' ? '  ⏸ <i>категория на паузе</i>' : ''}`,
     `<i>${h(periodLine)}</i>`,
     '',
-    everyone.length
-      ? `<b>Аккаунты: реально работали ${worked} из ${everyone.length}</b>`
+    states.length
+      ? `<b>Аккаунтов в категории: ${states.length} · реально работали ${worked}</b>`
       : `<b>Аккаунты</b>  <i>на категорию никто не назначен</i>`,
     ...(summary.length ? [`<i>${summary.join(' · ')}</i>`] : []),
-    `<i>🟢 отправлял · 🟡 исправен, но ничего не отправил · 🟠 спамблок · 🔴 не работает</i>`,
+    `<i>🟢 работал · 🟡 исправен, но ничего не отправил · 🟠 спамблок · 🔴 не работает · ⏸ на паузе</i>`,
     ...(kicked?.n ? [`🚪 Исключили из чатов: <b>${kicked.n}</b>`] : []),
+    ...(broken.length
+      ? [
+          '',
+          `⚠️ <b>Не работают: ${broken.length} из ${states.length}</b>`,
+          ...broken.map((s) => {
+            const contact = contactHtml(s.acc)
+            return `${STATE_ICON[s.state]} ${accountLink(s.acc)}${contact ? ` · ${contact}` : ''} — <b>${h(s.text)}</b> · ${h(rolesText(s.acc) || 'без роли')}`
+          }),
+        ]
+      : []),
     ...ROLE_GROUPS.flatMap((g) => {
       const members = states.filter((s) => primaryRole(s.acc) === g.role)
       if (!members.length) return []
       return ['', '━━━━━━━━━━━━━━━', groupHeader(g.icon, g.title, members), ...memberLines(members, (s) => accountLine(s.acc, g.role))]
     }),
-    ...(outsideStates.length
-      ? [
-          '',
-          '━━━━━━━━━━━━━━━',
-          groupHeader('🤖', 'Нейрокомментинг в проектах без категории', outsideStates),
-          '<i>Эти проекты не привязаны ни к одной категории, поэтому их аккаунтов нет в разделах выше</i>',
-          ...memberLines(outsideStates, (s) => {
-            const campaign = outside.find((x) => x.id === s.acc.id)?.campaign
-            return campaign ? `проект «${campaign}»` : ''
-          }),
-        ]
-      : []),
   ]
-
-  const idle = (await idleAccounts()).map((acc) => ({ acc, ...accountState(acc, tz) }))
-  if (idle.length) {
-    lines.push(
-      '',
-      '━━━━━━━━━━━━━━━',
-      `😴 <b>Стоят без дела</b> · ${idle.length}`,
-      '<i>Не назначены ни на одну категорию и ничего не делают</i>',
-      ...idle.slice(0, MAX_IDLE_LINES).map((s) => {
-        const contact = contactHtml(s.acc)
-        return `${STATE_ICON[s.state]} ${accountLink(s.acc)}${contact ? ` · ${contact}` : ''}${s.state === 'ok' ? '' : ` — <i>${h(s.text)}</i>`}`
-      }),
-      ...(idle.length > MAX_IDLE_LINES ? [`<i>…и ещё ${idle.length - MAX_IDLE_LINES}</i>`] : []),
-    )
-  }
 
   if (invite.enabled || inv.done + inv.skipped + inv.failed + inv.pending > 0) {
     lines.push(
@@ -560,7 +540,9 @@ export async function sendCategoryReport(row: ReportRow, tz: string, window?: Re
   if (!opts.skipRole) {
     const bot = await botForCategory(common ? (settings.reportBotId ?? null) : row.bot_id)
     const target = common ?? own
-    await botSend(bot.token, target, await buildCategoryReport(row.category_id, row.period, tz, window), [], { html: true })
+    for (const part of splitLines(await buildCategoryReport(row.category_id, row.period, tz, window))) {
+      await botSend(bot.token, target, part, [], { html: true })
+    }
     if (row.agent_enabled) await botSend(bot.token, target, await buildAgentReport(row.category_id, tz))
   }
 
