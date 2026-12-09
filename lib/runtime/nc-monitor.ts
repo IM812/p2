@@ -4,8 +4,9 @@ import { q, q1 } from '../server/db'
 import { sendAsAccount } from './account-report'
 import type { AppSettings } from '../types'
 import { localDayStart } from './ai-usage'
-import { BotApiError, botSend, escapeHtml as h } from './bot'
+import { BotApiError, botSend, escapeHtml as h, splitLines } from './bot'
 import { botForCategory } from './bots'
+import { accountState, accountsByIds, type AccountState } from './category-reports'
 import { errorText, floodWaitSeconds, sleep } from './events'
 import { type ClientProvider, ephemeralClients } from './tg-client'
 import { pluralize } from '../format'
@@ -25,16 +26,20 @@ function reportChatId(s: AppSettings) {
 /** The feed may go through another bot than the reports: the one that is a member of the feed group (NC_FEED_BOT_ID). */
 async function sendHtml(s: AppSettings, chatId: string, text: string, botId?: string) {
   const bot = await botForCategory(botId || s.reportBotId || null)
-  try {
-    await botSend(bot.token, { chatId, topicId: null }, text, [], { html: true })
-  } catch (err) {
-    // A basic group that became a supergroup: Telegram names the new ID, so one retry delivers it.
-    if (err instanceof BotApiError && err.migrateTo) {
-      console.error(`[nc-monitor] ${chatId} стала супергруппой, новый ID: ${err.migrateTo} — обновите NC_FEED_CHAT_ID`)
-      await botSend(bot.token, { chatId: String(err.migrateTo), topicId: null }, text, [], { html: true })
-      return
+  let target = chatId
+  for (const part of splitLines(text)) {
+    try {
+      await botSend(bot.token, { chatId: target, topicId: null }, part, [], { html: true })
+    } catch (err) {
+      // A basic group that became a supergroup: Telegram names the new ID, so one retry delivers it.
+      if (err instanceof BotApiError && err.migrateTo) {
+        console.error(`[nc-monitor] ${chatId} стала супергруппой, новый ID: ${err.migrateTo} — обновите NC_FEED_CHAT_ID`)
+        target = String(err.migrateTo)
+        await botSend(bot.token, { chatId: target, topicId: null }, part, [], { html: true })
+        continue
+      }
+      throw err
     }
-    throw err
   }
 }
 
@@ -157,14 +162,16 @@ export async function notifyCommentFailed(commentId: string, accountId?: string 
   }
 }
 
-/** Counts per account and channel since `since`. */
+const STATE_ICON: Record<AccountState, string> = { ok: '👤', paused: '⏸', spam: '🟠', banned: '🔴', auth: '🔴', error: '🔴' }
+
+/** Counts per account and channel since `since`, with every neurocommenter's health so broken ones are not hidden. */
 export async function buildNcReport(s: AppSettings, since: Date, title: string) {
   const [perAccount, perChannel] = await Promise.all([
     q<{ id: string; name: string; username: string | null; sent: number; failed: number }>(
       `select a.id, a.display_name as name, a.username,
               count(c.id) filter (where c.status = 'sent' and c.sent_at >= $1)::int as sent,
               count(c.id) filter (where c.status = 'failed' and c.updated_at >= $1)::int as failed
-       from neurocomment_accounts na
+       from (select distinct account_id from neurocomment_accounts) na
        join telegram_accounts a on a.id = na.account_id
        left join neurocomment_comments c on c.account_id = na.account_id
        group by a.id, a.display_name, a.username order by sent desc, a.display_name`,
@@ -179,15 +186,31 @@ export async function buildNcReport(s: AppSettings, since: Date, title: string) 
       [since],
     ),
   ])
+  const tz = s.timezone || 'Europe/Moscow'
+  const health = new Map((await accountsByIds(perAccount.map((a) => a.id))).map((a) => [a.id, accountState(a, tz)]))
+  const stateOf = (id: string) => health.get(id) ?? { state: 'ok' as AccountState, text: 'работает' }
+  const broken = perAccount.filter((a) => !['ok', 'paused'].includes(stateOf(a.id).state))
   const total = perAccount.reduce((sum, a) => sum + a.sent, 0)
   const failed = perAccount.reduce((sum, a) => sum + a.failed, 0)
-  const lines = [`📝 <b>${h(title)}</b>`, `<i>${h(s.workspaceName)}</i>`, '', `Всего комментариев: <b>${total}</b>${failed ? ` · не отправлено: ${failed}` : ''}`]
+  const lines = [
+    `📝 <b>${h(title)}</b>`,
+    `<i>${h(s.workspaceName)}</i>`,
+    '',
+    `Всего комментариев: <b>${total}</b>${failed ? ` · не отправлено: ${failed}` : ''}`,
+    ...(perAccount.length ? [`Аккаунтов: ${perAccount.length} · писали: ${perAccount.filter((a) => a.sent > 0).length}${broken.length ? ` · <b>не работают: ${broken.length}</b>` : ''}`] : []),
+  ]
+  if (broken.length) {
+    lines.push('', '⚠️ <b>Не работают</b>')
+    for (const a of broken) lines.push(`${STATE_ICON[stateOf(a.id).state]} ${accountLabel(a.name, a.username)} — <b>${h(stateOf(a.id).text)}</b>`)
+  }
   if (!perAccount.length) lines.push('', 'Нейрокомментаторы не назначены')
   for (const a of perAccount) {
-    lines.push('', `👤 ${accountLabel(a.name, a.username)} — ${pluralize(a.sent, ['комментарий', 'комментария', 'комментариев'])}`)
+    const st = stateOf(a.id)
+    lines.push('', `${STATE_ICON[st.state]} ${accountLabel(a.name, a.username)} — ${pluralize(a.sent, ['комментарий', 'комментария', 'комментариев'])}`)
+    if (st.state !== 'ok') lines.push(`⚠️ <i>${h(st.text)}</i>`)
     const rows = perChannel.filter((r) => r.account_id === a.id)
     for (const r of rows) lines.push(`• ${h(r.channel)} — ${r.n}`)
-    if (!rows.length) lines.push('• сегодня не писал(а)')
+    if (!rows.length) lines.push('• за период не писал(а)')
   }
   // A flaky database must not cost the whole report: the overview is an addition to it.
   lines.push(...channelsSummaryLines(await loadWatchedChannels().catch(() => [])))
